@@ -206,7 +206,7 @@ std::optional<CanMonitorError> CanMonitorService::PlanOwnBus(const CanMonitorOpe
         plan.own_data_bitrate = request.data_bitrate.value_or(0);
     }
 
-    if(!Canbus::IsBitrateSupported(plan.own_type, plan.own_bitrate)
+    if(!Canbus::IsBitrateSupported(CanbusType::CLASSICAL_CAN, plan.own_bitrate)
         || (plan.own_type == CanbusType::CANFD && !Canbus::IsBitrateSupported(plan.own_type, plan.own_data_bitrate)))
         return CanMonitorError::BAD_BITRATE;
 

@@ -21,8 +21,10 @@ run on the COM channel are in [cdmp.md](cdmp.md).
   unit has started it stops logging on every unit (see
   [logging.md](logging.md#configuration-updates)). `CanbusService` hands it to the configuration
   work queue when it has one, since the bus's thread is cooperative and has a 2 KiB stack.
-- Supported bitrates: 10k, 20k, 50k, 83333, 100k, 125k, 250k, 500k, 1M bit/s; CAN FD also 2M,
-  4M, 5M, 8M.
+- Nominal bitrates for both modes: 10k, 20k, 50k, 83333, 100k, 125k, 250k, 500k, 1M bit/s.
+  Only the CAN FD data phase also supports 2M, 4M, 5M and 8M, subject to controller timing.
+  If Zephyr's default sample point misses the configured tolerance, data timing retries with
+  an 80% target and the same tolerance (e.g. 4 Mbit/s with a 20 MHz controller clock).
 - **Receive.** The driver callback only queues the raw frame (`EERIE_LEAP_CANBUS_RX_QUEUE_SIZE`
   deep; a full queue drops and counts, `GetRxDroppedCount()`). A cooperative bottom-half thread at
   the highest priority decodes frames and calls the handlers. Give it a MetaIRQ level with

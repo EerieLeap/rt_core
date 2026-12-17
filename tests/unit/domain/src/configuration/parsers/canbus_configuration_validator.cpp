@@ -96,6 +96,16 @@ ZTEST(canbus_configuration_validator, test_extended_id_on_canfd_is_valid) {
     zassert_true(Validates(MakeConfiguration(CanbusType::CANFD, true, 0x18FF1234)));
 }
 
+ZTEST(canbus_configuration_validator, test_high_canfd_bitrate_is_data_only) {
+    auto configuration = MakeConfiguration(CanbusType::CANFD, false, 0x123, 1000000);
+    auto& channel = configuration.channel_configurations.at(0);
+    channel.data_bitrate = 4000000;
+    zassert_true(Validates(configuration));
+
+    channel.bitrate = 4000000;
+    zassert_false(Validates(configuration));
+}
+
 ZTEST(canbus_configuration_validator, test_frame_id_wider_than_standard_is_rejected) {
     zassert_false(
         Validates(MakeConfiguration(CanbusType::CLASSICAL_CAN, false, 0x18FF1234)),

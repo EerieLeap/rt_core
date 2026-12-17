@@ -22,15 +22,16 @@ using eerie_leap::subsys::threading::ScopedMutex;
 
 namespace {
 
-// NOTE: Borrowed from zephyr/drivers/can/can_common.c
-uint16_t SamplePointForBitrate(uint32_t bitrate) {
-    if(bitrate > 800000)
-        return 750; // 75.0%
+int CalculateDataTiming(const device* dev, can_timing& timing, uint32_t bitrate) {
+    if(bitrate < can_get_bitrate_min(dev) || bitrate > can_get_bitrate_max(dev))
+        return -ENOTSUP;
 
-    if(bitrate > 500000)
-        return 800; // 80.0%
+    const int error = can_calc_timing_data(dev, &timing, bitrate, 0);
+    if(error <= CONFIG_CAN_SAMPLE_POINT_MARGIN)
+        return error;
 
-    return 875; // 87.5%
+    // At 20 MHz and 4 Mbit/s Zephyr rounds 75% down to 3/5 quanta. Request 4/5 instead.
+    return can_calc_timing_data(dev, &timing, bitrate, 800);
 }
 
 void PrintCanLimitsDetails(uint32_t bitrate, int ret) {
@@ -198,7 +199,7 @@ bool Canbus::Configure(const CanbusConfig& config) {
         return false;
     }
 
-    if(!IsBitrateSupported(config.type, config.bitrate)) {
+    if(!IsBitrateSupported(CanbusType::CLASSICAL_CAN, config.bitrate)) {
         LOG_ERR("Bitrate %u is not supported for CAN type %u.", config.bitrate, static_cast<unsigned>(config.type));
         return false;
     }
@@ -288,9 +289,16 @@ bool Canbus::SetDataTiming(uint32_t bitrate) const {
     if(config_.type != CanbusType::CANFD)
         return false;
 
-    const int ret = can_set_bitrate_data(config_.canbus_dev, bitrate);
+    can_timing timing{};
+    const int error = CalculateDataTiming(config_.canbus_dev, timing, bitrate);
+    if(error < 0 || error > CONFIG_CAN_SAMPLE_POINT_MARGIN) {
+        LOG_ERR("Failed to calculate CANFD bitrate %u [%d].", bitrate, error < 0 ? error : -ERANGE);
+        return false;
+    }
+
+    const int ret = can_set_timing_data(config_.canbus_dev, &timing);
     if(ret != 0) {
-        LOG_ERR("Failed to set CANFD bitrate %u [%d].", bitrate, ret);
+        LOG_ERR("Failed to set CANFD data bitrate %u [%d].", bitrate, ret);
         return false;
     }
 
@@ -1092,11 +1100,7 @@ void Canbus::AutoDetectFrameCallback(const device* dev, can_frame* frame, void* 
 }
 
 bool Canbus::AutoDetectBitrate() {
-    const std::span<const uint32_t> supported_bitrates = config_.type == CanbusType::CANFD
-        ? std::span<const uint32_t>(CANFD_SUPPORTED_BITRATES)
-        : std::span<const uint32_t>(CLASSICAL_CAN_SUPPORTED_BITRATES);
-
-    for(const uint32_t bitrate : supported_bitrates) {
+    for(const uint32_t bitrate : CLASSICAL_CAN_SUPPORTED_BITRATES) {
         if(atomic_get(&auto_detect_running_) == 0 || !thread_->IsRunning()) {
             LOG_WRN("Bitrate detection stopped by user");
             return false;
@@ -1244,7 +1248,7 @@ void Canbus::PrintCanLimits() const {
 
     for(const auto bitrate : bitrates) {
         struct can_timing timing_data = { 0 };
-        const int ret = can_calc_timing(config_.canbus_dev, &timing_data, bitrate, SamplePointForBitrate(bitrate));
+        const int ret = can_calc_timing(config_.canbus_dev, &timing_data, bitrate, 0);
 
         PrintCanLimitsDetails(bitrate, ret);
     }
@@ -1263,7 +1267,7 @@ void Canbus::PrintCanFdLimits() const {
 
     for(const auto bitrate : bitrates) {
         struct can_timing timing_data = { 0 };
-        const int ret = can_calc_timing_data(config_.canbus_dev, &timing_data, bitrate, SamplePointForBitrate(bitrate));
+        const int ret = CalculateDataTiming(config_.canbus_dev, timing_data, bitrate);
 
         PrintCanLimitsDetails(bitrate, ret);
     }

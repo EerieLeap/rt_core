@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 
+#include <zephyr/drivers/can/can_fake.h>
 #include <zephyr/ztest.h>
 
 #include "canbus_test_support.h"
@@ -11,6 +12,8 @@ using namespace canbus_test;
 
 using eerie_leap::subsys::canbus::CanId;
 using eerie_leap::subsys::threading::ServiceState;
+
+DEFINE_FFF_GLOBALS;
 
 ZTEST_SUITE(canbus, NULL, NULL, ResetLoopbackDevice, NULL, NULL);
 
@@ -41,6 +44,29 @@ ZTEST(canbus, test_unsupported_bitrate_is_rejected) {
     Canbus canbus(MakeConfig(CanbusType::CLASSICAL_CAN, 500000));
 
     zassert_false(canbus.Configure(MakeConfig(CanbusType::CLASSICAL_CAN, 123456)));
+}
+
+ZTEST(canbus, test_canfd_4mbps_at_20mhz_uses_80_percent_sample_point) {
+    static can_timing applied{};
+    fake_can_get_capabilities_fake.custom_fake = [](const device*, can_mode_t* modes) {
+        *modes = CAN_MODE_FD;
+        return 0;
+    };
+    fake_can_get_core_clock_fake.custom_fake = [](const device*, uint32_t* rate) {
+        *rate = 20000000;
+        return 0;
+    };
+    fake_can_set_timing_data_fake.custom_fake = [](const device*, const can_timing* timing) {
+        applied = *timing;
+        return 0;
+    };
+    Canbus canbus(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CANFD, 1000000, 4000000));
+
+    zassert_true(canbus.Initialize());
+    zassert_equal(fake_can_set_timing_data_fake.call_count, 1);
+    zassert_equal(applied.prescaler, 1);
+    zassert_equal(applied.prop_seg + applied.phase_seg1, 3);
+    zassert_equal(applied.phase_seg2, 1);
 }
 
 ZTEST(canbus, test_configure_rolls_back_on_failure) {

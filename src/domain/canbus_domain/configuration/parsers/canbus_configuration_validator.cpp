@@ -88,7 +88,7 @@ void CanbusConfigurationValidator::ValidateIsExtendedId(const CanbusConfiguratio
 
 void CanbusConfigurationValidator::ValidateBitrate(const CanbusConfiguration& configuration) {
     for(const auto& [_, canbus_configuration] : configuration.channel_configurations) {
-        if(!Canbus::IsBitrateSupported(canbus_configuration.type, canbus_configuration.bitrate))
+        if(!Canbus::IsBitrateSupported(CanbusType::CLASSICAL_CAN, canbus_configuration.bitrate))
             InvalidCanbusConfiguration(canbus_configuration.bus_channel, "Invalid CAN bus bitrate");
     }
 }
