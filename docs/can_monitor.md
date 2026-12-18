@@ -155,13 +155,17 @@ out are not lost; they are counted as `filtered`.
 ### The `tap` record
 
 A TAP session swaps the bus's hardware filters to receive every frame (see [the filter swap](canbus.md#the-tap)).
+If the bus already receives every frame because its handlers exceeded the controller's filter
+capacity, the session reuses those filters without a swap or a `tap` record.
 Once the swap is done, the first record after it is a `tap` record. While both filter sets are installed, a
 frame that a unit consumer's filter also matches may be queued twice on the two drivers that call every matching
 filter (the ESP32's TWAI and the loopback driver): mark 1, frames around the record may be **repeated**. The
 MCP2518FD routes a frame through the first match and never repeats one. Where the driver has no room for both
 sets the swap removes first and adds after, so frames may be **missed**: mark 2. A client does not trust the
 frames right around a `tap` record for exact counts, and a changed-bytes table is reset by it. A bus that is
-detecting its bitrate writes none, and none is written at the end of a session.
+detecting its bitrate writes none, and none is written at the end of a session. If the driver
+refuses the accept-all filters after detection, a later registration that restores full reception
+produces a `tap` record with mark 2 before the next frame.
 
 ### Changed bytes
 

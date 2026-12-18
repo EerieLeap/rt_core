@@ -75,6 +75,45 @@ ZTEST(canbus, test_configure_rolls_back_on_failure) {
 
     zassert_false(canbus.Configure(MakeConfig(CanbusType::CLASSICAL_CAN, 7)));
     zassert_equal(canbus.GetDetectedBitrate(), 500000, "Failed Configure() must not clobber the live config");
+
+    // Fail after setting the new device's mode but before its bitrate is ready.
+    fake_can_set_timing_fake.return_val = -EIO;
+    zassert_false(
+        canbus.Configure(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CLASSICAL_CAN, 250000))
+    );
+    zassert_true(canbus.IsBitrateDetected());
+    zassert_equal(canbus.GetConfig().canbus_dev, LoopbackDevice());
+}
+
+ZTEST(canbus, test_fixed_bitrate_before_start_installs_deferred_handlers) {
+    FrameCollector collector;
+    Canbus canbus(MakeConfig(CanbusType::CLASSICAL_CAN, 0));
+    zassert_true(canbus.Initialize());
+    const CanId id = CanId::Standard(0x123);
+    zassert_true(canbus.RegisterFrameReceivedHandler(id, [&](const CanFrame& frame) {
+        collector.Collect(frame);
+    }) > 0);
+
+    zassert_true(canbus.Configure(MakeConfig()));
+    zassert_true(canbus.Start());
+    zassert_ok(canbus.SendFrame(id, std::array<uint8_t, 1>{ 1 }));
+    zassert_true(collector.Wait());
+}
+
+ZTEST(canbus, test_failed_reconfiguration_preserves_the_previous_bus_and_handlers) {
+    FrameCollector collector;
+    Canbus canbus(MakeConfig());
+    zassert_true(canbus.Initialize());
+    const CanId id = CanId::Standard(0x123);
+    zassert_true(canbus.RegisterFrameReceivedHandler(id, [&](const CanFrame& frame) {
+        collector.Collect(frame);
+    }) > 0);
+
+    // The loopback controller is already started even though the service is still stopped.
+    zassert_false(canbus.Configure(MakeConfig(CanbusType::CLASSICAL_CAN, 250000)));
+    zassert_true(canbus.Start());
+    zassert_ok(canbus.SendFrame(id, std::array<uint8_t, 1>{ 1 }));
+    zassert_true(collector.Wait(), "The existing handler must still receive on the original device");
 }
 
 ZTEST(canbus, test_register_handler_returns_positive_id) {

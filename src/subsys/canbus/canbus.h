@@ -69,7 +69,7 @@ public:
     /** @name Handler registration results */
     ///@{
     static constexpr int ERR_NOT_INITIALIZED = -1;
-    static constexpr int ERR_FILTER_REJECTED = -2;   ///< The driver has no free hardware filter.
+    static constexpr int ERR_FILTER_REJECTED = -2;   ///< The driver could not provide a receive filter.
     static constexpr int ERR_TOO_MANY_HANDLERS = -3; ///< MAX_HANDLERS_PER_FILTER reached.
     static constexpr int ERR_INVALID_ARGUMENT = -4;
     static constexpr int ERR_FILTER_OVERLAP = -5;   ///< Another filter accepts some of the same identifiers.
@@ -78,7 +78,7 @@ public:
 
     /// Handlers that may share one filter.
     static constexpr size_t MAX_HANDLERS_PER_FILTER = 8;
-    /// Distinct mask filters; exact filters are limited only by the driver.
+    /// Distinct mask filters; exact filters use the ID lookup table instead.
     static constexpr size_t MAX_MASK_FILTERS = 4;
 
     static constexpr k_timeout_t DEFAULT_SEND_TIMEOUT = K_MSEC(2);
@@ -102,13 +102,17 @@ private:
     alignas(8) char frame_msgq_buffer_[FRAME_MSGQ_SIZE * sizeof(CanbusRxEntry)] = {};
     mutable k_msgq frame_msgq_{};
 
-    // Guards config_, the filter entries, bitrate_detected_fn_, the tap and its filters.
+    // Guards config_, the filter entries, bitrate_detected_fn_, the tap and the accept-all filters.
     // Never taken from the RX callback, which only feeds the message queue.
     mutable k_mutex lock_{};
 
     CanbusConfig config_;
     std::unordered_map<uint32_t, FilterEntry> exact_entries_; // <CanId::Key(), entry>
     std::array<std::optional<FilterEntry>, MAX_MASK_FILTERS> mask_entries_;
+    std::array<size_t, 2> filter_counts_{}; // Distinct entries, standard then extended.
+    std::array<int, 2> filter_limits_{};
+    std::optional<size_t> shared_filter_limit_;
+    bool is_filter_fallback_ = false;
     int next_handler_id_ = 1;
 
     atomic_t is_initialized_ = ATOMIC_INIT(0);
@@ -141,13 +145,13 @@ private:
     static constexpr atomic_val_t FILTER_SWAP_REPEATED = 1;
     static constexpr atomic_val_t FILTER_SWAP_MAY_HAVE_MISSED = 2;
 
-    // The tap and its two accept-all hardware filters (standard, extended); guarded by lock_.
+    // The accept-all pair (standard, extended) serves both a tap and registrations beyond driver capacity.
+    std::array<int, 2> accept_all_filter_ids_ = { -1, -1 };
     ICanFrameTap* tap_ = nullptr;
-    std::array<int, 2> tap_filter_ids_ = { -1, -1 };
     uint64_t filter_swap_time_us_ = 0;
     // tap_ != nullptr, readable without lock_ so the receive thread takes the lock only while a tap is set.
     atomic_t tap_active_ = ATOMIC_INIT(0);
-    // The outcome of the swap SetTap() made, which the receive thread announces to the tap and clears.
+    // The receive thread announces a pending swap to the tap and clears it.
     atomic_t filter_swap_ = ATOMIC_INIT(FILTER_SWAP_NONE);
 
     // Allocated by the first SetTap() under lock_, then fixed until the destructor frees it.
@@ -212,15 +216,21 @@ private:
     FilterEntry* CreateEntry(const CanFilter& filter);
     void EraseEntry(const CanFilter& filter);
     bool HasOverlap(const CanFilter& filter) const;
-    bool InstallFilter(FilterEntry& entry);
+    int InstallFilter(FilterEntry& entry);
     void UninstallFilter(FilterEntry& entry) const;
-    bool InstallDeferredFilters();
+    int InstallHandlerFilters();
+    void RemoveHandlerFilters();
+    bool ExceedsFormatLimit() const;
+    void EnterFilterFallback(int shortfall);
+    void RestoreHandlerFilters();
+    bool UseSoftwareFiltering();
     void RemoveAllFilters();
     void ClearEntries();
     bool IsDetectingBitrate() const;
-    bool AddTapFilters();
-    void RemoveTapFilters();
-    bool HasTapFilters() const;
+    int AddAcceptAllFilters();
+    void RemoveAcceptAllFilters();
+    bool HasAcceptAllFilters() const;
+    void RecordFilterSwap(bool may_have_missed);
     void ClearTap();
     TxSlot* TakeTxSlot() const;
     void ReleaseTxSlot(TxSlot* slot) const;
@@ -254,7 +264,8 @@ public:
     /**
      * @brief Calls @p handler from the RX thread for every frame that passes @p filter.
      *
-     * A CanId registers an exact-match filter. Identical filters share one hardware filter.
+     * A CanId registers an exact-match filter. Identical filters share one entry. If the controller
+     * runs out of slots, two accept-all filters feed the software dispatch, even without a tap.
      *
      * @return A positive handler ID, or one of the ERR_* codes. ERR_FILTER_OVERLAP means another
      *         registered filter accepts some of the same identifiers.
@@ -262,7 +273,8 @@ public:
     int RegisterFrameReceivedHandler(const CanFilter& filter, CanFrameHandler handler);
 
     /**
-     * @brief Removes a handler; the hardware filter goes with its last handler.
+     * @brief Removes a handler. Removing the last handler of a filter lets the bus try hardware
+     *        filtering again when there is no tap.
      *
      * Waits for a dispatch in progress, so the handler is not running once this returns.
      */
@@ -274,16 +286,17 @@ public:
      * The receive thread calls the tap under the bus's lock, before it dispatches a received frame, so
      * clearing it (nullptr) waits for a call in progress and no call follows once this returns.
      *
-     * Setting a tap swaps the hardware filters: two accept-all filters (standard and extended) go in, then
-     * the registered handlers' filters go out, and the receive thread matches frames to handlers in
-     * software, so handlers get the same frames. A driver that calls every matching filter (Zephyr's
-     * SJA1000 core, the loopback driver) delivers a frame twice while both sets are installed, so frames
+     * Unless the bus already uses software filtering, setting a tap swaps the hardware filters: two
+     * accept-all filters (standard and extended) go in, then the registered handlers' filters go out.
+     * The receive thread matches frames to handlers in software. A driver that calls every matching filter
+     * (Zephyr's SJA1000 core, the loopback driver) delivers a frame twice while both sets are installed, so frames
      * around the swap may repeat. Where the driver has no room for the new filters, the old ones go first
-     * and frames may go missing; the tap hears which in OnFilterSwap(). Clearing the tap reverses the swap.
-     * Handlers registered meanwhile get no hardware filter until the tap goes.
+     * and frames may go missing; the tap hears which in OnFilterSwap(). Clearing the tap restores
+     * individual filters only if all registrations fit, including any made while the tap was set.
      *
      * While the bitrate is being detected, the tap is only recorded: the accept-all filters go in when
-     * detection succeeds, followed by an OnState() call with the controller's state.
+     * detection succeeds, followed by an OnState() call with the controller's state. If the driver
+     * refuses the pair, a later switch from individual filters to the pair is announced in OnFilterSwap().
      *
      * Remote frames reach the tap and never the handlers. Stopping or reconfiguring the bus clears the tap.
      *

@@ -29,10 +29,26 @@ run on the COM channel are in [cdmp.md](cdmp.md).
   deep; a full queue drops and counts, `GetRxDroppedCount()`). A cooperative bottom-half thread at
   the highest priority decodes frames and calls the handlers. Give it a MetaIRQ level with
   `CONFIG_NUM_METAIRQ_PRIORITIES=1`.
-- **Handlers.** `RegisterFrameReceivedHandler(filter, handler)` installs a hardware filter and
-  calls the handler from the RX thread for matching frames. Exact filters are limited by the
-  driver; at most 4 mask filters and 8 handlers per filter; a filter overlapping another is
-  rejected (`ERR_FILTER_OVERLAP`). Identical filters share one hardware filter.
+- **Handlers.** `RegisterFrameReceivedHandler(filter, handler)` calls the handler from the RX
+  thread for matching frames. Identical filters share one entry. At most 4 mask filters and 8
+  handlers per filter; a filter overlapping another is rejected (`ERR_FILTER_OVERLAP`).
+- **Filter capacity.** Normally each distinct entry gets a hardware filter. When the driver runs
+  out of slots, the bus switches to two accept-all filters (standard and extended) and matches
+  frames in software, even without a tap. This allows more exact IDs than the controller has
+  slots, at the cost of queueing and processing all bus traffic. The bus warns once when it falls
+  back to software filtering and logs when it returns to individual filters. Attaching a tap
+  alone is not a fallback.
+- **Returning to hardware.** With no tap, removing the last handler of an entry lets the bus
+  retry individual filters. It skips attempts that exceed the driver's standard or extended
+  filter limit. The two formats can share slots, so when both counts fit but the driver still
+  reports `-ENOSPC`, the bus remembers how many entries fit for subsequent removals. It checks
+  again when a tap is detached or the bus is reconfigured, since other users may have freed slots.
+  A driver without reported limits is tried directly.
+- **Driver errors.** For a new registration only `-ENOSPC` triggers the fallback. Other errors,
+  or failure to install the pair, reject the registration (`ERR_FILTER_REJECTED`). If filters
+  were removed, the bus restores the previous set. Handlers already accepted during detection,
+  under a tap or in software mode cannot be rejected retroactively. If installing their filters
+  fails for another reason, the bus logs the error and keeps or tries to install the pair.
 - **Send.** `SendFrame(id, data, timeout)` with a 2 ms default wait for TX queue space; returns
   `-ENETDOWN` while the bus is not running.
 - **Send a frame as it is.** `SendFrame(const CanFrame&, timeout)` keeps the frame's own IDE, FDF, BRS and
@@ -89,19 +105,24 @@ driver never calls back into a stopped bus.
   handlers' own would queue a frame twice. `SetTap(tap)` therefore swaps: it adds two accept-all
   filters (mask 0, one standard and one `CAN_FILTER_IDE`) with the receive callback, then uninstalls
   the handlers' filters. `DispatchFrame()` already matches in software, so handlers get the same
-  frames in the same order. `SetTap(nullptr)` installs the handlers' filters again and removes the
-  accept-all ones. A handler registered while the tap is set is recorded and installs no hardware
-  filter; it gets its filter when the tap goes.
+  frames in the same order. If the bus already uses the pair, attaching a tap reuses it without a
+  swap. `SetTap(nullptr)` detaches the observer and restores individual filters only if all entries
+  fit, including those registered while the tap was set. Otherwise the pair continues serving the
+  handlers without calling the former tap or echoing transmissions.
 - **What the swap may cost.** For the few filter writes both sets are installed, so a frame a handler
   matches may be queued twice on those two drivers: *repeated*. Where the driver has no room for two
-  more filters, the swap removes first and adds after, so a frame in between may be *missed*. Either way
-  the receive thread calls `OnFilterSwap(may_have_missed, time)` once, before the first entry it
-  handles after the swap; `SetTap()` only records the outcome in an atomic, which keeps the tap
-  single-producer. The MCP2518FD routes a frame through the first matching filter, so it cannot repeat one.
+  more filters, the swap removes first and adds after, so a frame in between may be *missed*. This
+  also applies to changes of filtering strategy without a tap. A swap records its time and sets
+  an atomic flag instead of calling the tap from `SetTap()` or handler registration. The receive
+  thread calls `OnFilterSwap(may_have_missed, time)` once before handling the next entry, so the
+  tap's ring still has a single producer. The MCP2518FD routes a frame through the first matching
+  filter, so it cannot repeat one.
 - **Bitrate detection.** While a bus detects its bitrate (bitrate 0), `SetTap()` only records the tap.
   When detection succeeds, the accept-all filters go in instead of the handlers' ones and the receive
   thread calls `OnState()` with the controller's state, so a session can report the detected bitrate.
-  The detection's own accept-all filter feeds only its counter, never the tap.
+  If the driver refuses the pair, the tap sees only frames received through the handlers' filters.
+  A later registration that succeeds in switching to the pair reports `OnFilterSwap(true, time)`
+  because the old filters went first. The detection's own filter feeds only its counter, never the tap.
 - **Remote frames.** With `CONFIG_CAN_ACCEPT_RTR` the drivers pass remote frames. The receive thread
   gives them to the tap and never dispatches them, tap or not: handlers have never been given a frame
   without a payload.
@@ -120,8 +141,7 @@ driver never calls back into a stopped bus.
 - **The queue entry** (`canbus_rx_entry.h`) is a trivially copyable `CanbusRxEntry`: the raw
   `can_frame`, `time_us`, a kind (`RECEIVED`, `TX_ECHO`, `STATE_CHANGE`), the TX error (int8, clamped)
   and, for a state entry, the `can_state` and error counters. About 90 bytes, so the default 32-entry
-  queue is about 2.8 KiB. With no tap, the only change on the receive path is the time each entry
-  carries; the receive thread ignores echo and state entries.
+  queue is about 2.8 KiB. With no tap the receive thread ignores echo and state entries.
 
 ## Stored configuration
 

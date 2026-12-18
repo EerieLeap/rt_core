@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 
+#include <zephyr/drivers/can/can_fake.h>
 #include <zephyr/kernel.h>
 #include <zephyr/ztest.h>
 
@@ -198,6 +199,46 @@ size_t FreeFilters() {
     ReleaseFilters(ids);
 
     return ids.size();
+}
+
+void SupplyBusActivity(Canbus& canbus) {
+    // The detection flag is set before filter installation. The callback runs after it.
+    k_sem ready{};
+    k_sem_init(&ready, 0, 1);
+    canbus.RegisterBitrateDetectedCallback([&](uint32_t) {
+        k_sem_give(&ready);
+    });
+
+    const can_frame activity = { .id = 0x7E0, .dlc = 0, .flags = 0 };
+    for(int i = 0; i < 400 && !canbus.IsBitrateDetected(); i++) {
+        can_send(LoopbackDevice(), &activity, K_NO_WAIT, NoopTxCallback, nullptr);
+        k_sleep(K_MSEC(20));
+    }
+    zassert_ok(k_sem_take(&ready, K_SECONDS(2)), "Bitrate detection did not finish");
+    canbus.RegisterBitrateDetectedCallback(nullptr);
+}
+
+void SetFakeFilterBanks(int slots_per_bank, bool separate_banks) {
+    static std::array<bool, 32> used{};
+    static int bank_size;
+    static int extended_offset;
+    used.fill(false);
+    bank_size = slots_per_bank;
+    extended_offset = separate_banks ? slots_per_bank : 0;
+    fake_can_get_max_filters_fake.return_val = slots_per_bank;
+    fake_can_add_rx_filter_fake.custom_fake = [](const device*, can_rx_callback_t, void*, const can_filter* filter) {
+        const int first = (filter->flags & CAN_FILTER_IDE) != 0 ? extended_offset : 0;
+        for(int i = first; i < first + bank_size; i++) {
+            if(!used[i]) {
+                used[i] = true;
+                return i;
+            }
+        }
+        return -ENOSPC;
+    };
+    fake_can_remove_rx_filter_fake.custom_fake = [](const device*, int id) {
+        used[id] = false;
+    };
 }
 
 // A tap that stays in OnFrame() until released, to show that clearing waits for a call in progress.
@@ -531,6 +572,74 @@ ZTEST(canbus_tap, test_swap_without_room_for_both_sets_reports_missed_frames_and
         zassert_true(canbus->RemoveFrameReceivedHandler(id));
 }
 
+ZTEST(canbus_tap, test_clearing_a_tap_over_capacity_keeps_every_handler) {
+    RecordingTap tap;
+    FrameCollector collector;
+    auto canbus = MakeRunningCanbus();
+    const auto collect = [&](const CanFrame& frame) {
+        collector.Collect(frame);
+    };
+
+    zassert_true(canbus->RegisterFrameReceivedHandler(TARGET_FILTER, collect) > 0);
+    for(uint32_t i = 0; i < MAX_FILTERS - 1; i++)
+        zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x400 + i), collect) > 0);
+
+    zassert_true(canbus->SetTap(&tap));
+    const int extra = canbus->RegisterFrameReceivedHandler(CanId::Standard(0x400 + MAX_FILTERS - 1), collect);
+    zassert_true(extra > 0);
+    zassert_true(canbus->SetTap(nullptr));
+    const size_t heard = tap.Events().size();
+    zassert_equal(FreeFilters(), MAX_FILTERS - 2);
+
+    for(uint32_t i = 0; i < MAX_FILTERS; i++) {
+        const CanId id = CanId::Standard(0x400 + i);
+        zassert_ok(canbus->SendFrame(id, PAYLOAD));
+        zassert_true(collector.Wait(), "Missing handler for 0x%x", id.id);
+        zassert_equal(collector.At(i).id, id.id);
+    }
+    zassert_ok(canbus->SendFrame(CanId::Extended(0x1FF00705), PAYLOAD));
+    zassert_true(collector.Wait(), "The original mask filter lost its frames");
+    zassert_equal(collector.At(MAX_FILTERS).id, 0x1FF00705);
+    zassert_false(collector.Wait(100), "Overlapping hardware filters delivered a duplicate");
+    zassert_equal(tap.Events().size(), heard);
+
+    zassert_true(canbus->RemoveFrameReceivedHandler(extra));
+    zassert_equal(FreeFilters(), 0, "All remaining filters fit the controller again");
+    zassert_ok(canbus->SendFrame(CanId::Extended(0x1FF00705), PAYLOAD));
+    zassert_true(collector.Wait());
+}
+
+ZTEST(canbus_tap, test_exhaustion_without_a_tap_switches_to_software_and_reuses_it_for_a_tap) {
+    RecordingTap tap;
+    FrameCollector collector;
+    auto canbus = MakeRunningCanbus();
+    const auto collect = [&](const CanFrame& frame) {
+        collector.Collect(frame);
+    };
+    const auto occupied = OccupyFilters(MAX_FILTERS - 3);
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x100), collect) > 0);
+    zassert_true(canbus->RegisterFrameReceivedHandler(TARGET_FILTER, collect) > 0);
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x301), collect) > 0);
+    const auto baseline = RunSequence(*canbus, collector);
+
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x302), collect) > 0);
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x303), collect) > 0);
+    zassert_equal(FreeFilters(), 1, "Only the accept-all pair should be installed");
+    zassert_true(RunSequence(*canbus, collector) == baseline);
+    zassert_ok(canbus->SendFrame(CanId::Standard(0x303), PAYLOAD));
+    zassert_true(collector.Wait());
+    zassert_false(collector.Wait(100));
+
+    zassert_true(canbus->SetTap(&tap));
+    zassert_true(RunSequence(*canbus, collector) == baseline);
+    zassert_equal(tap.CountFrames(CanId::Standard(0x200), false), 1);
+    zassert_equal(tap.Count(TapEvent::Kind::FILTER_SWAP), 0, "The bus already received every frame");
+    zassert_true(canbus->SetTap(nullptr));
+    zassert_true(canbus->Stop());
+    zassert_equal(FreeFilters(), 3);
+    ReleaseFilters(occupied);
+}
+
 ZTEST(canbus_tap, test_swap_that_the_driver_rejects_leaves_everything_as_before) {
     RecordingTap tap;
     auto canbus = MakeRunningCanbus();
@@ -543,6 +652,13 @@ ZTEST(canbus_tap, test_swap_that_the_driver_rejects_leaves_everything_as_before)
     // The handler holds one filter and nothing is free: removing it makes room for one of the tap's two.
     std::vector<int> occupied = OccupyFilters(MAX_FILTERS - 1);
 
+    zassert_equal(
+        canbus->RegisterFrameReceivedHandler(CanId::Standard(0x200), [](const CanFrame&) {}),
+        Canbus::ERR_FILTER_REJECTED
+    );
+    zassert_ok(canbus->SendFrame(CanId::Standard(0x100), PAYLOAD));
+    zassert_true(collector.Wait(), "A failed fallback must restore the previous registration");
+
     zassert_false(canbus->SetTap(&tap), "The driver has no room for the tap's filters");
     zassert_equal(FreeFilters(), 0, "The handler's filter must be back and the tap's gone");
 
@@ -554,6 +670,87 @@ ZTEST(canbus_tap, test_swap_that_the_driver_rejects_leaves_everything_as_before)
     ReleaseFilters(occupied);
     zassert_true(canbus->SetTap(&tap), "The tap must be settable once there is room");
     zassert_true(canbus->SetTap(nullptr));
+}
+
+ZTEST(canbus_tap, test_shared_pool_is_not_reprogrammed_until_the_handlers_fit) {
+    constexpr size_t CAPACITY = 16;
+    SetFakeFilterBanks(CAPACITY, false);
+    Canbus canbus(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CLASSICAL_CAN, 500000));
+    zassert_true(canbus.Initialize());
+
+    std::array<int, 64> ids{};
+    for(uint32_t i = 0; i < ids.size(); i++) {
+        ids[i] = canbus.RegisterFrameReceivedHandler(CanId{ 0x100 + i, i % 2 != 0 }, [](const CanFrame&) {});
+        zassert_true(ids[i] > 0);
+    }
+
+    const auto adds = fake_can_add_rx_filter_fake.call_count;
+    const auto removes = fake_can_remove_rx_filter_fake.call_count;
+    for(size_t i = 0; i < ids.size() - CAPACITY - 1; i++)
+        zassert_true(canbus.RemoveFrameReceivedHandler(ids[i]));
+
+    zassert_equal(fake_can_add_rx_filter_fake.call_count, adds, "17 entries still exceed the shared pool");
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, removes);
+    zassert_true(canbus.RemoveFrameReceivedHandler(ids[ids.size() - CAPACITY - 1]));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, removes + 2, "The pair should give way at capacity");
+}
+
+ZTEST(canbus_tap, test_two_missing_standard_filters_cannot_use_the_extended_slot) {
+    RecordingTap tap;
+    SetFakeFilterBanks(2, true);
+    Canbus canbus(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CLASSICAL_CAN, 500000));
+    zassert_true(canbus.Initialize());
+    zassert_true(canbus.SetTap(&tap));
+    const auto ignore = [](const CanFrame&) {};
+    const int extra = canbus.RegisterFrameReceivedHandler(CanId::Standard(0x100), ignore);
+    zassert_true(extra > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(CanId::Standard(0x101), ignore) > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(CanFilter::Masked(CanId::Standard(0x200), 0x700), ignore) > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(TARGET_FILTER, ignore) > 0);
+    zassert_true(canbus.SetTap(nullptr));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, 0, "The working pair must stay in place");
+
+    zassert_true(canbus.RemoveFrameReceivedHandler(extra));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, 2, "Two standard and one extended filter fit");
+}
+
+ZTEST(canbus_tap, test_an_unreported_bank_limit_does_not_cap_the_other_format) {
+    SetFakeFilterBanks(2, true);
+    fake_can_get_max_filters_fake.return_val = -ENOSYS;
+    Canbus canbus(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CLASSICAL_CAN, 500000));
+    zassert_true(canbus.Initialize());
+    const auto ignore = [](const CanFrame&) {};
+    const int extra = canbus.RegisterFrameReceivedHandler(CanId::Standard(0x100), ignore);
+    zassert_true(extra > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(CanId::Standard(0x101), ignore) > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(CanId::Standard(0x102), ignore) > 0);
+    zassert_true(canbus.RegisterFrameReceivedHandler(TARGET_FILTER, ignore) > 0);
+
+    const auto removes = fake_can_remove_rx_filter_fake.call_count;
+    zassert_true(canbus.RemoveFrameReceivedHandler(extra));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, removes + 2, "The two banks now fit all entries");
+}
+
+ZTEST(canbus_tap, test_driver_error_is_not_treated_as_a_shortage_of_filter_slots) {
+    RecordingTap tap;
+    fake_can_add_rx_filter_fake.custom_fake = [](const device*, can_rx_callback_t, void*, const can_filter* filter) {
+        if(filter->mask != 0)
+            return -EIO;
+
+        return (filter->flags & CAN_FILTER_IDE) != 0 ? 1 : 0;
+    };
+    Canbus canbus(CanbusConfig(DEVICE_DT_GET(DT_NODELABEL(fake_can)), CanbusType::CLASSICAL_CAN, 500000));
+    zassert_true(canbus.Initialize());
+    const CanId id = CanId::Standard(0x123);
+    zassert_equal(canbus.RegisterFrameReceivedHandler(id, [](const CanFrame&) {}), Canbus::ERR_FILTER_REJECTED);
+
+    zassert_true(canbus.SetTap(&tap));
+    const int handler = canbus.RegisterFrameReceivedHandler(id, [](const CanFrame&) {});
+    zassert_true(handler > 0);
+    zassert_true(canbus.SetTap(nullptr));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, 0, "Freeing slots cannot fix an I/O error");
+    zassert_true(canbus.RemoveFrameReceivedHandler(handler));
+    zassert_equal(fake_can_remove_rx_filter_fake.call_count, 2);
 }
 
 ZTEST(canbus_tap, test_remote_frames_reach_the_tap_and_no_handler) {
@@ -907,6 +1104,23 @@ ZTEST(canbus_tap, test_destroying_a_tapped_bus_leaves_no_filter_behind) {
     zassert_equal(FreeFilters(), MAX_FILTERS, "The driver would call back into a destroyed bus");
 }
 
+ZTEST(canbus_tap, test_deferred_handlers_over_capacity_are_served_after_bitrate_detection) {
+    FrameCollector collector;
+    auto canbus = std::make_unique<Canbus>(MakeConfig(CanbusType::CLASSICAL_CAN, 0));
+    zassert_true(canbus->Initialize());
+    zassert_true(canbus->RegisterFrameReceivedHandler(TARGET_FILTER, [&](const CanFrame& frame) {
+        collector.Collect(frame);
+    }) > 0);
+    for(uint32_t i = 0; i < MAX_FILTERS; i++)
+        zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x400 + i), [](const CanFrame&) {}) > 0);
+
+    zassert_true(canbus->Start());
+    SupplyBusActivity(*canbus);
+    zassert_equal(FreeFilters(), MAX_FILTERS - 2);
+    zassert_ok(canbus->SendFrame(CanId::Extended(0x1FF00705), PAYLOAD));
+    zassert_true(collector.Wait());
+}
+
 ZTEST(canbus_tap, test_tap_set_while_the_bitrate_is_detected_is_fed_once_it_is) {
     RecordingTap tap;
     // Bitrate 0 selects auto detection, which needs bus activity to succeed.
@@ -925,13 +1139,7 @@ ZTEST(canbus_tap, test_tap_set_while_the_bitrate_is_detected_is_fed_once_it_is) 
     Settle();
     zassert_equal(tap.Events().size(), 0, "Nothing is installed yet, and no swap happened");
 
-    // The loopback bus is silent; the detection needs a few frames in its sampling window.
-    const can_frame activity = { .id = 0x7E0, .dlc = 0, .flags = 0 };
-    for(int i = 0; i < 400 && !canbus->IsBitrateDetected(); i++) {
-        can_send(LoopbackDevice(), &activity, K_NO_WAIT, NoopTxCallback, nullptr);
-        k_sleep(K_MSEC(20));
-    }
-    zassert_true(canbus->IsBitrateDetected(), "The bitrate was not detected");
+    SupplyBusActivity(*canbus);
 
     zassert_true(
         WaitUntil([&] {
@@ -958,6 +1166,39 @@ ZTEST(canbus_tap, test_tap_set_while_the_bitrate_is_detected_is_fed_once_it_is) 
 
     zassert_true(canbus->SetTap(nullptr));
     zassert_equal(FreeFilters(), MAX_FILTERS - 1, "The handler's filter must replace the tap's");
+}
+
+ZTEST(canbus_tap, test_tap_hears_when_a_later_registration_recovers_full_reception) {
+    RecordingTap tap;
+    auto canbus = std::make_unique<Canbus>(MakeConfig(CanbusType::CLASSICAL_CAN, 0));
+    zassert_true(canbus->Initialize());
+    auto occupied = OccupyFilters(MAX_FILTERS - 1);
+    const auto ignore = [](const CanFrame&) {};
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x100), ignore) > 0);
+    zassert_true(canbus->SetTap(&tap));
+    zassert_true(canbus->Start());
+    SupplyBusActivity(*canbus);
+    zassert_equal(tap.Count(TapEvent::Kind::STATE), 1);
+    zassert_equal(tap.Count(TapEvent::Kind::FILTER_SWAP), 0);
+
+    // At detection there was room for one handler but not the pair. Now two slots are ours.
+    can_remove_rx_filter(LoopbackDevice(), occupied.back());
+    occupied.pop_back();
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x101), ignore) > 0);
+    zassert_true(canbus->RegisterFrameReceivedHandler(CanId::Standard(0x102), ignore) > 0);
+    ReleaseFilters(occupied);
+
+    const CanId unmatched = CanId::Standard(0x200);
+    zassert_ok(canbus->SendFrame(unmatched, PAYLOAD));
+    zassert_true(WaitUntil([&] {
+        return tap.CountFrames(unmatched, false) == 1;
+    }));
+    zassert_equal(tap.Count(TapEvent::Kind::FILTER_SWAP), 1);
+    const auto events = tap.Events();
+    zassert_equal(events.at(1).kind, TapEvent::Kind::FILTER_SWAP, "The swap must precede the next frame");
+    zassert_true(events.at(1).may_have_missed);
+    zassert_true(canbus->SetTap(nullptr));
+    zassert_equal(FreeFilters(), MAX_FILTERS - 3, "The other user released its slots during the session");
 }
 
 ZTEST(canbus_tap, test_tap_set_and_cleared_while_the_bitrate_is_detected) {

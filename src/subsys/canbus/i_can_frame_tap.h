@@ -25,7 +25,7 @@ public:
     /// A change of the bus's state, on the receive thread.
     virtual void OnState(can_state state, can_bus_err_cnt counters, uint64_t time_us) = 0;
 
-    /// The filter swap SetTap() made has ended; frames around it may have repeated, or (may_have_missed) gone missing.
+    /// A swap to accept-all filters has ended; frames around it may have repeated, or (may_have_missed) gone missing.
     /// On the receive thread, before the first entry it handles after the swap.
     virtual void OnFilterSwap(bool may_have_missed, uint64_t time_us) = 0;
 };

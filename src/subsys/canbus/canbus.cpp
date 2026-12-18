@@ -213,8 +213,7 @@ bool Canbus::Configure(const CanbusConfig& config) {
 
     ScopedMutex guard(lock_);
 
-    // A previous run may still hold filters bound to the old device. A tap does not survive a
-    // reconfiguration: its accept-all filters would have to follow the device and the filter swap.
+    // Release both kinds of filters before switching devices. A tap does not survive reconfiguration.
     ClearTap();
     RemoveAllFilters();
 
@@ -227,6 +226,9 @@ bool Canbus::Configure(const CanbusConfig& config) {
     const auto rollback = [&] {
         config_ = previous_config;
         RegisterStateChangeCallback();
+        if(IsBitrateDetected())
+            RestoreHandlerFilters();
+
         return false;
     };
 
@@ -235,14 +237,14 @@ bool Canbus::Configure(const CanbusConfig& config) {
 
     RegisterStateChangeCallback();
 
-    atomic_clear(&bitrate_detected_);
-
+    // Keep the previous detection state until the new configuration succeeds.
     if(config_.bitrate == 0) {
         LOG_INF("Auto-bitrate mode enabled - will detect on bus activity.");
         if(!StartActivityMonitoring()) {
             LOG_ERR("Failed to start activity monitoring.");
             return rollback();
         }
+        atomic_clear(&bitrate_detected_);
     } else {
         if(!SetTiming(config_.bitrate)) {
             PrintCanLimits();
@@ -260,9 +262,21 @@ bool Canbus::Configure(const CanbusConfig& config) {
             return rollback();
         }
 
+        StopActivityMonitoring();
         atomic_set(&bitrate_detected_, 1);
         LOG_INF("Bitrate set to: %u.", config_.bitrate);
     }
+
+    for(size_t i = 0; i < filter_limits_.size(); i++) {
+        filter_limits_[i] = can_get_max_filters(config_.canbus_dev, i == 1);
+        if(filter_limits_[i] < 0 && filter_limits_[i] != -ENOSYS)
+            LOG_WRN(
+                "Unable to query the %s CAN filter limit [%d].", i == 1 ? "extended" : "standard", filter_limits_[i]
+            );
+    }
+
+    if(IsBitrateDetected())
+        RestoreHandlerFilters();
 
     atomic_set(&is_initialized_, 1);
     LOG_INF("CANBus configured successfully.");
@@ -583,6 +597,7 @@ int Canbus::RegisterFrameReceivedHandler(const CanFilter& requested_filter, CanF
             LOG_ERR("All %zu mask filters are in use.", MAX_MASK_FILTERS);
             return ERR_TOO_MANY_FILTERS;
         }
+        filter_counts_[filter.is_extended ? 1 : 0]++;
     }
 
     if(entry->handlers.size() >= MAX_HANDLERS_PER_FILTER) {
@@ -599,16 +614,27 @@ int Canbus::RegisterFrameReceivedHandler(const CanFilter& requested_filter, CanF
         return handler_id;
     }
 
-    // The tap's accept-all filters feed this handler through the software dispatch until the tap goes.
-    if(tap_ != nullptr) {
-        LOG_DBG("Frame received handler for 0x%08X/0x%08X served by the tap's filters.", filter.id, filter.mask);
+    if(HasAcceptAllFilters())
         return handler_id;
-    }
 
-    if(!InstallFilter(*entry)) {
+    const int error = InstallFilter(*entry);
+    if(error != 0) {
+        if(error == -ENOSPC && UseSoftwareFiltering()) {
+            EnterFilterFallback(1);
+            // The tap may have been left on individual filters after bitrate detection.
+            if(tap_ != nullptr)
+                RecordFilterSwap(true);
+
+            return handler_id;
+        }
+
         entry->handlers.erase(handler_id);
         if(entry->handlers.empty())
             EraseEntry(filter);
+
+        // Restore the original set only after removing the rejected registration.
+        if(error == -ENOSPC)
+            RestoreHandlerFilters();
 
         return ERR_FILTER_REJECTED;
     }
@@ -674,6 +700,8 @@ Canbus::FilterEntry* Canbus::CreateEntry(const CanFilter& filter) {
 }
 
 void Canbus::EraseEntry(const CanFilter& filter) {
+    filter_counts_[filter.is_extended ? 1 : 0]--;
+
     if(filter.IsExact()) {
         exact_entries_.erase(CanId{ filter.id, filter.is_extended }.Key());
         return;
@@ -696,9 +724,9 @@ bool Canbus::HasOverlap(const CanFilter& filter) const {
     });
 }
 
-bool Canbus::InstallFilter(FilterEntry& entry) {
+int Canbus::InstallFilter(FilterEntry& entry) {
     if(entry.filter_id >= 0)
-        return true;
+        return 0;
 
     const can_filter filter = { .id = entry.filter.id,
         .mask = entry.filter.mask,
@@ -706,13 +734,14 @@ bool Canbus::InstallFilter(FilterEntry& entry) {
 
     const int filter_id = can_add_rx_filter(config_.canbus_dev, CanFrameReceivedCallback, this, &filter);
     if(filter_id < 0) {
-        LOG_ERR("Unable to add rx filter [%d].", filter_id);
-        return false;
+        if(filter_id != -ENOSPC)
+            LOG_ERR("Unable to add rx filter [%d].", filter_id);
+        return filter_id;
     }
 
     entry.filter_id = filter_id;
 
-    return true;
+    return 0;
 }
 
 void Canbus::UninstallFilter(FilterEntry& entry) const {
@@ -723,53 +752,155 @@ void Canbus::UninstallFilter(FilterEntry& entry) const {
     entry.filter_id = -1;
 }
 
-bool Canbus::InstallDeferredFilters() {
-    bool all_installed = true;
+// The number of slots short, or a driver error that freeing slots cannot fix.
+int Canbus::InstallHandlerFilters() {
+    std::array<bool, 2> full{};
+    int missing = 0;
+    int error = 0;
+    const auto install = [&](FilterEntry& entry) {
+        if(entry.filter_id >= 0)
+            return;
+
+        // Once a format runs out of slots, count the rest without calling the driver for each ID.
+        bool& exhausted = full[entry.filter.is_extended ? 1 : 0];
+        const int ret = exhausted ? -ENOSPC : InstallFilter(entry);
+        if(ret == -ENOSPC) {
+            exhausted = true;
+            missing++;
+        } else if(ret < 0) {
+            error = ret;
+        }
+    };
 
     for(auto& [_, entry] : exact_entries_)
-        all_installed &= InstallFilter(entry);
+        install(entry);
 
     for(auto& entry : mask_entries_) {
         if(entry.has_value())
-            all_installed &= InstallFilter(entry.value());
+            install(entry.value());
     }
 
-    return all_installed;
+    return error != 0 ? error : missing;
+}
+
+void Canbus::RemoveHandlerFilters() {
+    for(auto& [_, entry] : exact_entries_)
+        UninstallFilter(entry);
+
+    for(auto& entry : mask_entries_) {
+        if(entry.has_value())
+            UninstallFilter(entry.value());
+    }
+}
+
+bool Canbus::ExceedsFormatLimit() const {
+    for(size_t i = 0; i < filter_counts_.size(); i++) {
+        if(filter_limits_[i] > 0 && std::cmp_greater(filter_counts_[i], filter_limits_[i]))
+            return true;
+    }
+
+    return false;
+}
+
+void Canbus::EnterFilterFallback(int shortfall) {
+    const size_t count = filter_counts_[0] + filter_counts_[1];
+    // Only infer a shared limit when both banks report enough slots for their own format.
+    // Otherwise a full standard bank, for example, says nothing about the extended bank.
+    if(shortfall > 0 && filter_limits_[0] > 0 && filter_limits_[1] > 0 && !ExceedsFormatLimit())
+        shared_filter_limit_ = count - static_cast<size_t>(shortfall);
+
+    if(!is_filter_fallback_) {
+        LOG_WRN(
+            "%s: using software CAN filtering; all frames enter the RX queue (filter count: %zu).",
+            config_.canbus_dev->name, count
+        );
+        is_filter_fallback_ = true;
+    }
+}
+
+void Canbus::RestoreHandlerFilters() {
+    const size_t count = filter_counts_[0] + filter_counts_[1];
+    if(HasAcceptAllFilters() && (ExceedsFormatLimit() || (shared_filter_limit_ && count > *shared_filter_limit_))) {
+        EnterFilterFallback(0);
+        return;
+    }
+
+    int missing = InstallHandlerFilters();
+
+    // Keep coverage while trying individual filters. Only give up the pair if freeing its two
+    // slots could make the rest fit. Drivers may share slots between standard and extended IDs.
+    if(HasAcceptAllFilters() && missing > 0 && std::cmp_less_equal(missing, accept_all_filter_ids_.size())) {
+        RemoveAcceptAllFilters();
+        missing = InstallHandlerFilters();
+    }
+
+    if(missing != 0) {
+        // Slots occupied by the pair are available to the handlers when the pair goes.
+        if(HasAcceptAllFilters() && missing > 0)
+            missing -= static_cast<int>(accept_all_filter_ids_.size());
+
+        if(UseSoftwareFiltering()) {
+            EnterFilterFallback(missing);
+            return;
+        }
+
+        if(InstallHandlerFilters() != 0) {
+            LOG_ERR("Unable to restore every CAN handler filter.");
+            return;
+        }
+    }
+
+    RemoveAcceptAllFilters();
+    if(is_filter_fallback_) {
+        LOG_INF("%s: restored individual hardware CAN filters.", config_.canbus_dev->name);
+        is_filter_fallback_ = false;
+        shared_filter_limit_.reset();
+    }
+}
+
+bool Canbus::UseSoftwareFiltering() {
+    // Some drivers call every matching filter, so never leave individual filters beside the pair.
+    RemoveHandlerFilters();
+    const int error = AddAcceptAllFilters();
+    if(error != 0) {
+        LOG_ERR("Unable to install the accept-all CAN filters [%d].", error);
+        return false;
+    }
+
+    return true;
 }
 
 bool Canbus::IsDetectingBitrate() const {
     return atomic_get(&auto_detect_running_) != 0 && !IsBitrateDetected();
 }
 
-bool Canbus::HasTapFilters() const {
-    return tap_filter_ids_[0] >= 0 || tap_filter_ids_[1] >= 0;
+bool Canbus::HasAcceptAllFilters() const {
+    return accept_all_filter_ids_[0] >= 0;
 }
 
 // Accept-all filters (mask 0), one for standard and one for extended identifiers, to the same callback
 // the handlers' filters use. All or none.
-bool Canbus::AddTapFilters() {
-    if(HasTapFilters())
-        return true;
+int Canbus::AddAcceptAllFilters() {
+    if(HasAcceptAllFilters())
+        return 0;
 
-    for(size_t i = 0; i < tap_filter_ids_.size(); i++) {
+    for(size_t i = 0; i < accept_all_filter_ids_.size(); i++) {
         const can_filter filter = { .id = 0, .mask = 0, .flags = static_cast<uint8_t>(i == 1 ? CAN_FILTER_IDE : 0) };
 
         const int filter_id = can_add_rx_filter(config_.canbus_dev, CanFrameReceivedCallback, this, &filter);
         if(filter_id < 0) {
-            LOG_WRN("Unable to add the tap's rx filter [%d].", filter_id);
-            RemoveTapFilters();
-
-            return false;
+            RemoveAcceptAllFilters();
+            return filter_id;
         }
 
-        tap_filter_ids_[i] = filter_id;
+        accept_all_filter_ids_[i] = filter_id;
     }
 
-    return true;
+    return 0;
 }
 
-void Canbus::RemoveTapFilters() {
-    for(int& filter_id : tap_filter_ids_) {
+void Canbus::RemoveAcceptAllFilters() {
+    for(int& filter_id : accept_all_filter_ids_) {
         if(filter_id >= 0)
             can_remove_rx_filter(config_.canbus_dev, filter_id);
 
@@ -777,19 +908,20 @@ void Canbus::RemoveTapFilters() {
     }
 }
 
-// Requires lock_. For a bus that goes away or is reconfigured: the driver must not call back afterwards,
-// and the handlers' filters are the caller's to remove or keep.
+void Canbus::RecordFilterSwap(bool may_have_missed) {
+    filter_swap_time_us_ = NowUs();
+    atomic_set(&filter_swap_, may_have_missed ? FILTER_SWAP_MAY_HAVE_MISSED : FILTER_SWAP_REPEATED);
+}
+
 void Canbus::ClearTap() {
     tap_ = nullptr;
     atomic_clear(&tap_active_);
     atomic_set(&filter_swap_, FILTER_SWAP_NONE);
-
-    RemoveTapFilters();
 }
 
 // Receive thread. The tap is called under lock_, as the handlers are, so SetTap(nullptr) waits for a call
-// in progress and none follows it. A swap SetTap() finished is announced first, so the tap hears of it
-// before the first entry it sees after the swap; SetTap() never calls the tap itself (R-11: one producer).
+// in progress and none follows it. Announce a swap before the first entry the tap sees after it.
+// Only this thread calls the tap (R-11: one producer).
 template<typename Call>
 void Canbus::WithTap(Call&& call) {
     if(atomic_get(&tap_active_) == 0)
@@ -815,29 +947,11 @@ bool Canbus::SetTap(ICanFrameTap* tap) {
 
     if(tap == nullptr) {
         // The receive thread waits on lock_ from here on, so no call to the old tap is left.
-        tap_ = nullptr;
-        atomic_clear(&tap_active_);
-        atomic_set(&filter_swap_, FILTER_SWAP_NONE);
-
-        // While the bitrate is detected no filter is installed, the handlers' ones wait for it.
-        if(IsDetectingBitrate())
-            return true;
-
-        // The tap's filters never went in (the driver refused them after detection): the handlers'
-        // ones are installed already, or go in now.
-        if(!HasTapFilters()) {
-            if(!InstallDeferredFilters())
-                LOG_ERR("Unable to restore every handler filter after the tap.");
-
-            return true;
-        }
-
-        // The handlers' filters go in before the accept-all ones leave; where the driver has no room for
-        // both, the rest follow once the room is there.
-        const bool all_installed = InstallDeferredFilters();
-        RemoveTapFilters();
-        if(!all_installed && !InstallDeferredFilters())
-            LOG_ERR("Unable to restore every handler filter after the tap.");
+        ClearTap();
+        // Other users of the controller may have freed slots during the session.
+        shared_filter_limit_.reset();
+        if(!IsDetectingBitrate())
+            RestoreHandlerFilters();
 
         return true;
     }
@@ -861,54 +975,39 @@ bool Canbus::SetTap(ICanFrameTap* tap) {
         }
     }
 
-    if(IsDetectingBitrate()) {
-        // Nothing is installed yet: BitrateAutodetectTask() installs the accept-all filters and reports
-        // the state when detection succeeds.
-        tap_ = tap;
-        atomic_set(&tap_active_, 1);
-
-        return true;
-    }
-
-    bool may_have_missed = false;
-
-    if(AddTapFilters()) {
-        // Both sets are installed for a moment: a frame may reach a handler twice.
-        RemoveAllFilters();
-    } else {
-        // No room for both: a frame may go missing between the two steps.
-        may_have_missed = true;
-        RemoveAllFilters();
-
-        if(!AddTapFilters()) {
-            InstallDeferredFilters();
-            LOG_ERR("The driver rejected the tap's rx filters.");
-
+    if(!IsDetectingBitrate() && !HasAcceptAllFilters()) {
+        const int error = AddAcceptAllFilters();
+        if(error == 0) {
+            RemoveHandlerFilters();
+        } else if(error == -ENOSPC) {
+            if(!UseSoftwareFiltering()) {
+                RestoreHandlerFilters();
+                return false;
+            }
+        } else {
+            LOG_ERR("The driver rejected the tap's rx filters [%d].", error);
             return false;
         }
+
+        RecordFilterSwap(error == -ENOSPC);
     }
 
     tap_ = tap;
     atomic_set(&tap_active_, 1);
 
-    filter_swap_time_us_ = NowUs();
-    atomic_set(&filter_swap_, may_have_missed ? FILTER_SWAP_MAY_HAVE_MISSED : FILTER_SWAP_REPEATED);
-
     return true;
 }
 
 void Canbus::RemoveAllFilters() {
-    for(auto& [_, entry] : exact_entries_)
-        UninstallFilter(entry);
-
-    for(auto& entry : mask_entries_) {
-        if(entry.has_value())
-            UninstallFilter(entry.value());
-    }
+    RemoveAcceptAllFilters();
+    RemoveHandlerFilters();
+    is_filter_fallback_ = false;
+    shared_filter_limit_.reset();
 }
 
 void Canbus::ClearEntries() {
     exact_entries_.clear();
+    filter_counts_ = {};
 
     for(auto& entry : mask_entries_)
         entry.reset();
@@ -934,6 +1033,9 @@ bool Canbus::RemoveFrameReceivedHandler(int handler_id) {
     const CanFilter filter = entry->filter;
     UninstallFilter(*entry);
     EraseEntry(filter);
+
+    if(tap_ == nullptr && HasAcceptAllFilters())
+        RestoreHandlerFilters();
 
     return true;
 }
@@ -976,14 +1078,10 @@ void Canbus::BitrateAutodetectTask() {
                 callback = bitrate_detected_fn_;
 
                 if(tap_ == nullptr) {
-                    InstallDeferredFilters();
+                    RestoreHandlerFilters();
                 } else {
-                    // The tap's filters stand in for the handlers' ones, which the software dispatch serves.
-                    // Without room for them the handlers keep their own, and the tap sees only their frames.
-                    if(!AddTapFilters()) {
-                        LOG_ERR("Unable to add the tap's rx filters after bitrate detection.");
-                        InstallDeferredFilters();
-                    }
+                    if(!UseSoftwareFiltering())
+                        RestoreHandlerFilters();
 
                     can_state state = CAN_STATE_ERROR_ACTIVE;
                     can_bus_err_cnt err_cnt = {};
