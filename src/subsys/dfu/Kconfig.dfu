@@ -2,7 +2,10 @@ menuconfig EERIE_LEAP_DFU
     bool "EerieLeap firmware update"
     # A unit without the system domain has no product ID for the image identity.
     default y if BOOTLOADER_MCUBOOT && EERIE_LEAP_DOMAIN_SYSTEM
-    depends on EERIE_LEAP_SMP && FLASH && FLASH_MAP
+    # FLASH_MAP is also selected by the filesystem shell. Depending on it here creates a
+    # Kconfig cycle through the watchdog and HWINFO drivers. Require its prerequisite instead.
+    depends on EERIE_LEAP_SMP && FLASH && FLASH_HAS_DRIVER_ENABLED
+    select FLASH_MAP
     select STREAM_FLASH
     select IMG_MANAGER
     select IMG_ERASE_PROGRESSIVELY
