@@ -47,6 +47,12 @@ west twister -c --disable-warnings-as-errors -j 4 -O ./twister-out -T ./tests
 and can starve the container. Narrow a run with `-t <tag>` (`unit`, `functional`,
 `utilities`, `subsys.adc`, ...) or `-T <suite path>`.
 
+[CI](.github/workflows/tests.yml) runs the platforms below in parallel, with a
+separate compiler cache and `twister-results-<platform>` artifact for each.
+The `native_sim` job also runs clang-tidy. To reproduce one job's test selection,
+add `-p <platform>` to the command above. When adding a platform, include it and
+its SDK toolchain in the CI matrix.
+
 ### Platforms
 
 | Platform          | Architecture | Bits | Endianness |
