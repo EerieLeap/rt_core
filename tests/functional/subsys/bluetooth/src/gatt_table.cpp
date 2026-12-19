@@ -26,6 +26,7 @@ const bt_uuid* ServiceUuidOf(const bt_gatt_service_static& service) {
 // The handle the stack gives the declaration of the static service `uuid`, 0 if there is none.
 static uint16_t HandleOfService(const bt_uuid* uuid) {
     uint16_t handle = 1;
+    // NOLINTNEXTLINE(readability-else-after-return): the else is in Zephyr's __ASSERT, which the macro expands
     STRUCT_SECTION_FOREACH(bt_gatt_service_static, service) {
         if(bt_uuid_cmp(ServiceUuidOf(*service), uuid) == 0)
             return handle;
@@ -39,6 +40,7 @@ static uint16_t HandleOfService(const bt_uuid* uuid) {
 // The handle the stack gives the first static attribute of type `uuid`, 0 if there is none.
 static uint16_t HandleOfFirstAttribute(const bt_uuid* uuid) {
     uint16_t handle = 1;
+    // NOLINTNEXTLINE(readability-else-after-return): the else is in Zephyr's __ASSERT, which the macro expands
     STRUCT_SECTION_FOREACH(bt_gatt_service_static, service) {
         for(size_t i = 0; i < service->attr_count; ++i, ++handle) {
             if(bt_uuid_cmp(service->attrs[i].uuid, uuid) == 0)
