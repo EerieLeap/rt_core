@@ -36,9 +36,9 @@ struct AssetImageTraits {
     std::span<const uint32_t> compressions;
     /**
      * The facts of the file @p name, from its head; nullopt for a file of the kind that is not such an
-     * image (a raw `.bin`, an `.svg`) or whose head does not read. LIST asks it once per listed stored
-     * file, on the configuration work queue without the registry's lock. It may read the file's first
-     * bytes; it must not take the LVGL lock.
+     * image (an `.svg`) or whose head does not read. LIST asks it once per listed stored file, on the
+     * configuration work queue without the registry's lock. It may read the file's first bytes; it must
+     * not take the LVGL lock.
      */
     std::function<std::optional<AssetImageInfo>(std::string_view name)> get_info;
 };
@@ -97,9 +97,10 @@ struct AssetProvider {
      */
     std::span<const BuiltInAsset> built_ins;
     /**
-     * The pixel format of the kind's raw pixel files, as the number of an LVGL colour format
-     * (0x14 RGB565A8, 0x15 AL88), for a kind whose files carry no header to tell it; the SMP assets
-     * group lists it as `fmt`. 0: not a raw pixel kind, nothing is listed.
+     * For a kind of images the unit draws on its display, the display's native LVGL colour format with
+     * alpha (0x14 RGB565A8 on a 16-bit display, 0x15 AL88 on an 8-bit one), which tells a client the
+     * display's colour depth; the SMP assets group lists it as `fmt`. It is no file's format: an image
+     * file names its own, one of image.formats. 0: nothing is listed.
      */
     uint32_t pixel_format = 0;
     /// What the kind's self-describing image files are; empty for any other kind.

@@ -4344,7 +4344,7 @@ ZTEST_F(smp_assets_group, test_kinds_lists_the_formats_and_compressions_of_a_kin
     zassert_true(response.entry_lists[0].at("ext") == std::vector<std::string>({ ".bin", ".lvimg" }));
     zassert_true(response.entry_flags[0].at("avail"));
     zassert_true(response.entries[0].contains("free"));
-    zassert_false(response.entries[0].contains("fmt"), "A kind of image files sets no raw format by itself");
+    zassert_false(response.entries[0].contains("fmt"), "fmt comes from pixel_format alone, not the image traits");
 
     for(size_t i = 1; i < response.entries.size(); i++) {
         zassert_false(

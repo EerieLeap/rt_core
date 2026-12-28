@@ -89,10 +89,10 @@ public:
         /// with their dot and `avail` whether the volume is mounted now. `free` and `used` (bytes on the
         /// kind's volume) are sent only while `avail` is true; `free` is the number WRITE checks `len`
         /// against, and only a hint: files take whole blocks, so a `len` below it can still be NO_SPACE.
-        /// `fmt` (the LVGL colour format of the kind's raw pixel files) is there for a kind that sets
-        /// AssetProvider::pixel_format. `fmts` and `cmps` (the colour formats and the compression methods,
-        /// LVGL's numbers, of the kind's self-describing image files) are there for a kind that sets
-        /// AssetProvider::image.formats and image.compressions. None of the three is sent otherwise.
+        /// `fmt` (the display's native LVGL colour format with alpha, for a kind of images the unit draws) is
+        /// there for a kind that sets AssetProvider::pixel_format. `fmts` and `cmps` (the colour formats and
+        /// the compression methods, LVGL's numbers, of the kind's self-describing image files) are there for a
+        /// kind that sets AssetProvider::image.formats and image.compressions. None of the three is sent otherwise.
         KINDS = 0,
         /// Read `{kind, off?}`: `{entries: [{name, size, end_ms?, builtin?, growing?, img?}], next?}`. The files of the
         /// kind with a valid name from position `off` (0 when absent), as many as fit into the response.

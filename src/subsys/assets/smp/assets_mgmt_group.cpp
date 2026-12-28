@@ -497,8 +497,8 @@ int AssetsMgmtGroup::ExecuteKinds(smp_streamer* ctxt) {
         const std::string& directory = store.GetDirectory();
         const bool is_available = store.IsAvailable();
         const AssetStore::Space space = is_available ? store.GetSpace() : AssetStore::Space{};
-        // fmt joins the entry of a raw pixel kind, fmts and cmps that of a kind with image files, free and used
-        // while the volume is mounted.
+        // fmt joins the entry of a kind drawn on the display, fmts and cmps that of a kind with image files, free
+        // and used while the volume is mounted.
         const bool has_format = provider->pixel_format != 0;
         const bool has_formats = !provider->image.formats.empty();
         const bool has_compressions = !provider->image.compressions.empty();
