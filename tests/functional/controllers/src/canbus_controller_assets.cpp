@@ -7,6 +7,8 @@
 
     #include <zephyr/ztest.h>
 
+    #include "subsys/assets/asset_store.h"
+
     #include "script_assets_test_support.h"
 
 using namespace script_assets_test;

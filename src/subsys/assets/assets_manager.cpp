@@ -6,6 +6,7 @@
 
 #include "subsys/threading/scoped_mutex.h"
 
+#include "asset_store.h"
 #include "assets_manager.h"
 
 namespace eerie_leap::subsys::assets {

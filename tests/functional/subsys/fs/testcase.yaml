@@ -21,5 +21,5 @@ tests:
       - qemu_cortex_a53
       - qemu_riscv64
       - qemu_malta
-    extra_configs:
-      - CONFIG_EERIE_LEAP_FS_STREAM_WRITE_BUFFER_SIZE=0
+    extra_conf_files:
+      - conf/functional.subsys.fs.unbuffered.conf

@@ -1,5 +1,6 @@
 #include <utility>
 
+#include "asset_store.h"
 #include "assets_manager.h"
 
 #include "script_asset_provider.h"

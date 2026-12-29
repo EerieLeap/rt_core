@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -11,9 +12,10 @@
 #include "utilities/string/ascii_case.h"
 
 #include "asset_kind.h"
-#include "asset_store.h"
 
 namespace eerie_leap::subsys::assets {
+
+class AssetStore;
 
 /// The most bytes of an upload's head that AssetProvider::check_content may ask for.
 inline constexpr uint8_t MAX_CONTENT_HEAD_SIZE = 32;

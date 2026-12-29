@@ -7,7 +7,6 @@
 
 #include "asset_kind.h"
 #include "asset_provider.h"
-#include "asset_store.h"
 
 namespace eerie_leap::subsys::assets {
 

@@ -17,5 +17,5 @@ tests:
   functional.can_monitor_domain.no_tx:
     extra_args:
       - RT_CORE_NO_TX=y
-    extra_configs:
-      - CONFIG_EERIE_LEAP_CAN_MONITOR_TX=n
+    extra_conf_files:
+      - conf/functional.can_monitor_domain.no_tx.conf
