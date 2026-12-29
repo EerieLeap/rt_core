@@ -24,8 +24,8 @@ tests:
   functional.logging_control.raised_cdmp_stack:
     platform_exclude:
       - native_sim
-    extra_configs:
-      - CONFIG_EERIE_LEAP_CDMP_WORK_QUEUE_STACK_SIZE=8192
+    extra_conf_files:
+      - conf/functional.logging_control.raised_cdmp_stack.conf
   # The writer role, as rt_daq builds it: the logging domain next to the controller, so rt_core's
   # CMakeLists.txt globs control/ twice and de-duplicates it. logging_controller_writer.cpp and
   # logging_controller_writer_updates.cpp replace the two remote files, and the other cases run
@@ -34,15 +34,5 @@ tests:
   # writer registers the log files with (the LOGS cases of logging_controller_writer.cpp); the others
   # build the controller without it.
   functional.logging_control.writer_role:
-    extra_configs:
-      - CONFIG_EERIE_LEAP_ASSETS=y
-      - CONFIG_EERIE_LEAP_DOMAIN_LOGGING=y
-      - CONFIG_EERIE_LEAP_LOG_MIN_FREE_SPACE_MB=0
-      - CONFIG_EERIE_LEAP_MDF=y
-      - CONFIG_EERIE_LEAP_PRODUCT_ID=50178
-      - CONFIG_EERIE_LEAP_HW_VERSION_MAJOR=2
-      - CONFIG_EERIE_LEAP_HW_VERSION_MINOR=1
-      - CONFIG_EERIE_LEAP_SW_VERSION_MAJOR=1
-      - CONFIG_EERIE_LEAP_SW_VERSION_MINOR=2
-      - CONFIG_EERIE_LEAP_SW_VERSION_PATCH=3
-      - CONFIG_TIMING_FUNCTIONS=y
+    extra_conf_files:
+      - conf/functional.logging_control.writer_role.conf
